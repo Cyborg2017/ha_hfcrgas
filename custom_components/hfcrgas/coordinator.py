@@ -47,12 +47,14 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
         self._daily_history: dict[str, dict] | None = None
         self._retry_attempt: int = 0
         self._retry_unsub: Callable[[], None] | None = None
+        self._daily_unsub: Callable[[], None] | None = None
         self._update_hour, self._update_minute = self._parse_update_time()
         self._schedule_next_update()
 
-    def _parse_update_time(self) -> tuple[int, int]:
+    def _parse_update_time(self, options: dict | None = None) -> tuple[int, int]:
         """读取选项中的每日轮询时间."""
-        raw = self.config_entry.options.get(CONF_UPDATE_TIME, DEFAULT_UPDATE_TIME)
+        options = self.config_entry.options if options is None else options
+        raw = options.get(CONF_UPDATE_TIME, DEFAULT_UPDATE_TIME)
         try:
             hour, minute = raw.split(":")
             return int(hour), int(minute)
@@ -75,19 +77,47 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
 
     async def async_setup_daily_refresh(self) -> None:
         """注册每日定时刷新."""
-        # 每天到点触发
-        unsub = async_track_time_change(
+        self.config_entry.async_on_unload(self._cancel_daily)
+        self.config_entry.async_on_unload(self._cancel_retry)
+        self._register_daily_refresh()
+        # 启动时如果还没有数据，后台触发一次刷新，避免阻塞集成启动
+        if self.data is None:
+            self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _register_daily_refresh(self) -> None:
+        """按当前轮询时间注册每日定时触发."""
+        self._cancel_daily()
+        self._daily_unsub = async_track_time_change(
             self.hass,
             self._handle_time_change,
             hour=self._update_hour,
             minute=self._update_minute,
             second=0,
         )
-        self.config_entry.async_on_unload(unsub)
-        self.config_entry.async_on_unload(self._cancel_retry)
-        # 启动时如果还没有数据，立即刷新一次（首次刷新已由实体平台完成）
-        if self.data is None:
-            await self.async_request_refresh()
+
+    @callback
+    def _cancel_daily(self) -> None:
+        """取消每日定时触发."""
+        if self._daily_unsub is not None:
+            self._daily_unsub()
+            self._daily_unsub = None
+
+    @callback
+    def apply_options(self, options: dict) -> None:
+        """选项变更后就地应用，避免重载集成导致刷新死循环."""
+        hour, minute = self._parse_update_time(options)
+        if (hour, minute) == (self._update_hour, self._update_minute):
+            return
+        self._update_hour, self._update_minute = hour, minute
+        self._register_daily_refresh()
+        self._schedule_next_update()
+        _LOGGER.info("轮询时间已更新为 %02d:%02d", hour, minute)
+        if self.data is not None:
+            data = dict(self.data)
+            data["next_update_time"] = self._next_update
+            self.data = data
+            self.async_update_listeners()
 
     @callback
     def _handle_time_change(self, now: datetime) -> None:

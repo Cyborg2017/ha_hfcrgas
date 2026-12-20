@@ -31,10 +31,6 @@ except Exception:
 from .const import DOMAIN
 from .coordinator import HFCRGasCoordinator
 
-import logging
-
-_LOGGER = logging.getLogger(__name__)
-
 
 @dataclass(frozen=True, kw_only=True)
 class HFCRGasSensorEntityDescription(SensorEntityDescription):
@@ -330,12 +326,6 @@ async def async_setup_entry(
 ) -> None:
     """设置传感器实体."""
     coordinator: HFCRGasCoordinator = entry.runtime_data
-
-    # 首次获取数据，容忍失败（服务器504等不应阻止集成加载）
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except Exception:  # noqa: BLE001
-        _LOGGER.warning("首次数据刷新失败，集成仍将加载")
 
     huhao = entry.data["huhao"]
 

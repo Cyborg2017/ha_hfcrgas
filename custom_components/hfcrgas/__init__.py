@@ -116,8 +116,10 @@ async def _register_lovelace_resource(hass: HomeAssistant) -> None:
 async def _async_options_updated(
     hass: HomeAssistant, entry: HFCRGasConfigEntry
 ) -> None:
-    """选项变更后重载集成，让新的轮询时间生效."""
-    await hass.config_entries.async_reload(entry.entry_id)
+    """选项变更后立即应用新的轮询时间，无需重载集成."""
+    coordinator = entry.runtime_data
+    if coordinator is not None:
+        coordinator.apply_options(entry.options)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
