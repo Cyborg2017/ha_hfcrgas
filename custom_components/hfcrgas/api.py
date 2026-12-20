@@ -110,7 +110,7 @@ class HFCRGasAPI:
         else:
             form_str = ""
 
-        _LOGGER.info("POST %s data=%s", path, form_str[:200])
+        _LOGGER.debug("POST %s", path)
 
         try:
             async with session.post(
@@ -128,10 +128,8 @@ class HFCRGasAPI:
 
                 status = result.get("status")
                 if status != 200:
-                    _LOGGER.warning("POST %s 返回非200状态: status=%s, message=%s",
-                                    path, status, result.get("message", ""))
-                else:
-                    _LOGGER.info("POST %s 成功", path)
+                    _LOGGER.debug("POST %s 返回非200状态: status=%s, message=%s",
+                                  path, status, result.get("message", ""))
                 return result
         except asyncio.TimeoutError as err:
             raise HFCRGasAPIError(f"请求超时: {path}") from err
@@ -147,7 +145,7 @@ class HFCRGasAPI:
                 headers=self._get_headers(),
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
-                _LOGGER.info("初始化会话响应状态: %s", resp.status)
+                _LOGGER.debug("初始化会话响应状态: %s", resp.status)
         except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             _LOGGER.debug("初始化会话失败: %s", err)
 
@@ -164,7 +162,7 @@ class HFCRGasAPI:
             url = f"{BASE_URL}/router/{page_path}"
             if self.encrypted_yhh:
                 url += f"?yhh={quote(self.encrypted_yhh, safe='')}"
-            _LOGGER.info("访问页面获取auth: %s", url)
+            _LOGGER.debug("访问页面获取auth: %s", page_path)
             async with session.get(
                 url,
                 headers=self._get_headers(),
@@ -174,7 +172,7 @@ class HFCRGasAPI:
                 match = re.search(r'id="auth"\s+value="([^"]*)"', html)
                 if match:
                     auth_val = match.group(1)
-                    _LOGGER.info("从 %s 获取到 auth: %s", page_path, auth_val[:20])
+                    _LOGGER.debug("从 %s 获取到 auth", page_path)
                     return auth_val
                 else:
                     _LOGGER.warning("从 %s 未找到 auth, 页面内容前300字符: %s",
@@ -376,8 +374,8 @@ class HFCRGasAPI:
             )
 
         # 可能凭证过期，尝试刷新
-        _LOGGER.warning("请求 %s 失败 (status=%s)，尝试刷新凭证",
-                        path, result.get("status"))
+        _LOGGER.warning("请求 %s 失败 (status=%s, %s)，尝试刷新凭证",
+                        path, result.get("status"), result.get("message", ""))
         try:
             await self._refresh_credentials()
         except Exception:  # noqa: BLE001
@@ -501,12 +499,11 @@ class HFCRGasAPI:
             yhh_plain = self.encrypted_yhh or ""
             encrypted_yhh = self._aes_encrypt(yhh_plain, aes_key, aes_iv)
             data["yhh"] = encrypted_yhh
-            _LOGGER.info("getBghByYhh: 原始yhh=%s, 加密yhh=%s",
-                         yhh_plain[:10], encrypted_yhh[:20])
+            _LOGGER.debug("getBghByYhh: 使用页面 auth 加密 yhh")
 
         try:
             result = await self._post("/query/getBghByYhh", data)
-            _LOGGER.info("getBghByYhh响应: status=%s, data=%s",
+            _LOGGER.debug("getBghByYhh响应: status=%s, data=%s",
                          result.get("status"), str(result.get("data"))[:200])
             if result.get("status") == 200 and result.get("data"):
                 bgh_list = result["data"]
@@ -515,7 +512,7 @@ class HFCRGasAPI:
                         self.rqb_id = bgh_list[0].get("rqbId", "")
                     if not self.rqb_gh:
                         self.rqb_gh = bgh_list[0].get("rqbGh", "")
-                    _LOGGER.info("getBghByYhh获取到: rqb_gh=%s, rqb_id=%s", self.rqb_gh, self.rqb_id)
+                    _LOGGER.debug("getBghByYhh获取到: rqb_gh=%s, rqb_id=%s", self.rqb_gh, self.rqb_id)
         except HFCRGasAPIError as e:
             _LOGGER.debug("getBghByYhh失败: %s", e)
 
@@ -533,14 +530,14 @@ class HFCRGasAPI:
                     "resourceIdentifier": self.resource_identifier,
                 }
                 result = await self._post("/query/getBillList", bill_data)
-                _LOGGER.info("getBillList(获取表号)响应: status=%s", result.get("status"))
+                _LOGGER.debug("getBillList(获取表号)响应: status=%s", result.get("status"))
                 if result.get("status") == 200 and result.get("data"):
                     bills = result["data"].get("list", [])
                     if bills and isinstance(bills, list):
                         cust_no = bills[0].get("custNo", "")
                         if cust_no:
                             self.rqb_gh = cust_no
-                            _LOGGER.info("从账单列表获取到表号: %s", self.rqb_gh)
+                            _LOGGER.debug("从账单列表获取到表号: %s", self.rqb_gh)
             except HFCRGasAPIError:
                 _LOGGER.debug("从账单列表获取表号失败")
 
@@ -558,7 +555,7 @@ class HFCRGasAPI:
                 result2 = await self._post("/query/getRqbLx", data2)
                 if result2.get("status") == 200 and result2.get("data"):
                     self.meter_type = result2["data"]
-                    _LOGGER.info("获取到表类型: %s", self.meter_type)
+                    _LOGGER.debug("获取到表类型: %s", self.meter_type)
             except HFCRGasAPIError:
                 _LOGGER.debug("获取表类型失败")
 
@@ -589,7 +586,7 @@ class HFCRGasAPI:
         payload = result.get("data") or {}
         yql = payload.get("YQL", []) or []
         dates = payload.get("riQi", []) or []
-        _LOGGER.info("getWlwDay %s~%s 返回 %d 条, %s ~ %s",
+        _LOGGER.debug("getWlwDay %s~%s 返回 %d 条, %s ~ %s",
                      start_date.strftime("%Y%m%d"), today.strftime("%Y%m%d"),
                      len(yql),
                      str(dates[0])[:10] if dates else "-",
@@ -613,7 +610,7 @@ class HFCRGasAPI:
         }
 
         result = await self._request_with_retry("/query/getBillList", data)
-        _LOGGER.info("账单列表API响应status=%s", result.get("status"))
+        _LOGGER.debug("账单列表API响应status=%s", result.get("status"))
         return result.get("data") or {}
 
     async def get_yearly_usage(self) -> float:
@@ -714,7 +711,7 @@ class HFCRGasAPI:
         """获取所有燃气数据（供 coordinator 调用）."""
         await self._ensure_session_valid()
 
-        _LOGGER.info("开始获取数据: rqb_gh=%s, rqb_id=%s",
+        _LOGGER.debug("开始获取数据: rqb_gh=%s, rqb_id=%s",
                      self.rqb_gh, self.rqb_id)
 
         # 凭证与服务端会话绑定：轮询前先重建会话并重新获取凭证，
@@ -793,7 +790,7 @@ class HFCRGasAPI:
             biao_ji_shus = daily_data.get("biaoJiShus", [])
             ri_qi = daily_data.get("riQi", [])
 
-            _LOGGER.info("日用量数据: YQL=%d条, biaoJiShus=%d条, riQi=%d条",
+            _LOGGER.debug("日用量数据: YQL=%d条, biaoJiShus=%d条, riQi=%d条",
                          len(yql), len(biao_ji_shus), len(ri_qi))
 
             if yql:
@@ -837,7 +834,7 @@ class HFCRGasAPI:
 
         if bill_data and isinstance(bill_data, dict):
             bills = bill_data.get("list", [])
-            _LOGGER.info("账单数据: %d条账单", len(bills))
+            _LOGGER.debug("账单数据: %d条账单", len(bills))
             if bills:
                 try:
                     last_bill_amount = float(bills[0].get("totalAmt", 0))
