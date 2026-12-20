@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from homeassistant.util import dt as dt_util
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.event import async_call_later, async_track_time_change
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -17,6 +18,9 @@ from .api import HFCRGasAPI, HFCRGasAPIError, HFCRGasAuthError
 from .const import DAILY_UPDATE_HOUR, DAILY_UPDATE_MINUTE, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+# 刷新失败后的重试间隔（秒）：5、15、30、60 分钟，之后每 60 分钟一次
+RETRY_DELAYS = (300, 900, 1800, 3600)
 
 
 class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
@@ -41,6 +45,8 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
         self._next_update: datetime | None = None
         self._history_store: Store | None = None
         self._daily_history: dict[str, dict] | None = None
+        self._retry_attempt: int = 0
+        self._retry_unsub: Callable[[], None] | None = None
         self._schedule_next_update()
 
     def _schedule_next_update(self) -> None:
@@ -66,13 +72,42 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
             second=0,
         )
         self.config_entry.async_on_unload(unsub)
-        # 启动时立即刷新一次
-        await self.async_request_refresh()
+        self.config_entry.async_on_unload(self._cancel_retry)
+        # 启动时如果还没有数据，立即刷新一次（首次刷新已由实体平台完成）
+        if self.data is None:
+            await self.async_request_refresh()
 
     @callback
     def _handle_time_change(self, now: datetime) -> None:
         """定时触发刷新."""
         _LOGGER.info("定时刷新触发: %s", now)
+        self._cancel_retry()
+        self.hass.async_create_task(self.async_request_refresh())
+
+    @callback
+    def _cancel_retry(self) -> None:
+        """取消待执行的重试."""
+        if self._retry_unsub is not None:
+            self._retry_unsub()
+            self._retry_unsub = None
+
+    @callback
+    def _schedule_retry(self) -> None:
+        """刷新失败后按退避间隔安排重试，而不是等到次日."""
+        self._cancel_retry()
+        delay = RETRY_DELAYS[min(self._retry_attempt, len(RETRY_DELAYS) - 1)]
+        self._retry_attempt += 1
+        self._next_update = dt_util.now() + timedelta(seconds=delay)
+        _LOGGER.warning(
+            "数据更新失败，%d 分钟后重试（第 %d 次）", delay // 60, self._retry_attempt
+        )
+        self._retry_unsub = async_call_later(self.hass, delay, self._handle_retry)
+
+    @callback
+    def _handle_retry(self, _now: datetime) -> None:
+        """重试定时器触发."""
+        self._retry_unsub = None
+        _LOGGER.info("开始重试刷新数据（第 %d 次）", self._retry_attempt)
         self.hass.async_create_task(self.async_request_refresh())
 
     async def _merge_daily_history(self, data: dict) -> None:
@@ -115,8 +150,8 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
             else 0.0
         )
 
-    async def _async_update_data(self) -> dict:
-        """从 API 获取最新数据."""
+    async def _fetch_data(self) -> dict:
+        """调用 API 获取数据，失败时抛出 HFCRGasAPIError."""
         try:
             # 确保凭证有效
             if not self.api.encrypted_yhh or not self.api.resource_identifier:
@@ -124,37 +159,38 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
                 await self.api.bind()
 
             data = await self.api.get_all_data()
-            await self._merge_daily_history(data)
-
-            # 更新下次更新时间
-            self._schedule_next_update()
-
-            # 将下次更新时间加入返回数据
-            data["next_update_time"] = self._next_update
-
-            # 更新配置中的认证信息
-            self._update_entry_data()
-
-            return data
-
         except HFCRGasAuthError as err:
             _LOGGER.warning("认证失败，尝试重新绑定: %s", err)
             try:
                 await self.api.bind()
                 data = await self.api.get_all_data()
-                await self._merge_daily_history(data)
-                self._schedule_next_update()
-                data["next_update_time"] = self._next_update
-                self._update_entry_data()
-                return data
             except HFCRGasAPIError as retry_err:
-                raise UpdateFailed(f"重新绑定后仍然失败: {retry_err}") from retry_err
+                raise HFCRGasAPIError(f"重新绑定后仍然失败: {retry_err}") from retry_err
 
-        except HFCRGasAPIError as err:
+        await self._merge_daily_history(data)
+        self._update_entry_data()
+        return data
+
+    async def _async_update_data(self) -> dict:
+        """从 API 获取最新数据."""
+        try:
+            data = await self._fetch_data()
+        except Exception as err:  # noqa: BLE001
+            self._schedule_retry()
+            if self.data is not None:
+                # 保留上次成功的数据，避免写入全 0 或实体变为不可用，等待重试
+                _LOGGER.warning("获取数据失败，保留上次数据并稍后重试: %s", err)
+                data = dict(self.data)
+                data["next_update_time"] = self._next_update
+                return data
             raise UpdateFailed(f"获取数据失败: {err}") from err
 
-        except Exception as err:
-            raise UpdateFailed(f"未知错误: {err}") from err
+        # 成功：清除重试状态，恢复正常每日调度
+        self._cancel_retry()
+        self._retry_attempt = 0
+        self._schedule_next_update()
+        data["next_update_time"] = self._next_update
+        return data
 
     def _update_entry_data(self) -> None:
         """如果认证信息有变化，更新配置."""
