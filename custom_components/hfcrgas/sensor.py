@@ -179,6 +179,9 @@ class HFCRGasSensorEntity(CoordinatorEntity[HFCRGasCoordinator], SensorEntity):
 
     _attr_has_entity_name = True
 
+    # daylist 体积超过 recorder 单条属性上限（16KB），不写入数据库，仅保留在实时状态中供卡片读取
+    _unrecorded_attributes = frozenset({"daylist"})
+
     entity_description: HFCRGasSensorEntityDescription
 
     def __init__(
