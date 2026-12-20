@@ -22,6 +22,17 @@
       "already_configured": "该户号已经配置过"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "合燃华润燃气选项",
+        "description": "选择每日轮询时间。燃气数据由燃气公司在凌晨更新，请按微信小程序实际更新数据的时间设置，不能早于系统更新时间，否则可能取到尚未更新的旧数据。",
+        "data": {
+          "update_time": "每日轮询时间"
+        }
+      }
+    }
+  },
   "entity": {
     "sensor": {
       "meter_reading": {

@@ -8,10 +8,17 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 
 from .api import HFCRGasAPI, HFCRGasAPIError, HFCRGasAuthError, validate_input
-from .const import DOMAIN
+from .const import (
+    CONF_UPDATE_TIME,
+    DEFAULT_UPDATE_TIME,
+    DOMAIN,
+    UPDATE_TIME_OPTIONS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,4 +91,42 @@ class HFCRGasConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="user",
             data_schema=data_schema,
             errors=errors,
+        )
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> HFCRGasOptionsFlow:
+        """返回选项流程."""
+        return HFCRGasOptionsFlow(config_entry)
+
+
+class HFCRGasOptionsFlow(config_entries.OptionsFlow):
+    """集成选项：每日轮询时间."""
+
+    def __init__(self, config_entry: ConfigEntry | None = None) -> None:
+        """兼容新旧版本 Home Assistant 的 OptionsFlow 初始化."""
+        try:
+            super().__init__(config_entry)
+        except TypeError:
+            super().__init__()
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """选择每日轮询时间."""
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+
+        current = self.config_entry.options.get(
+            CONF_UPDATE_TIME, DEFAULT_UPDATE_TIME
+        )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_UPDATE_TIME, default=current): vol.In(
+                        UPDATE_TIME_OPTIONS
+                    )
+                }
+            ),
         )

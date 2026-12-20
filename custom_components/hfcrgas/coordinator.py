@@ -15,7 +15,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import HFCRGasAPI, HFCRGasAPIError, HFCRGasAuthError
-from .const import DAILY_UPDATE_HOUR, DAILY_UPDATE_MINUTE, DOMAIN
+from .const import CONF_UPDATE_TIME, DEFAULT_UPDATE_TIME, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,13 +47,25 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
         self._daily_history: dict[str, dict] | None = None
         self._retry_attempt: int = 0
         self._retry_unsub: Callable[[], None] | None = None
+        self._update_hour, self._update_minute = self._parse_update_time()
         self._schedule_next_update()
+
+    def _parse_update_time(self) -> tuple[int, int]:
+        """读取选项中的每日轮询时间."""
+        raw = self.config_entry.options.get(CONF_UPDATE_TIME, DEFAULT_UPDATE_TIME)
+        try:
+            hour, minute = raw.split(":")
+            return int(hour), int(minute)
+        except (AttributeError, ValueError):
+            _LOGGER.warning("无效的轮询时间 %s，使用默认 %s", raw, DEFAULT_UPDATE_TIME)
+            hour, minute = DEFAULT_UPDATE_TIME.split(":")
+            return int(hour), int(minute)
 
     def _schedule_next_update(self) -> None:
         """计算下次更新时间."""
         now = dt_util.now()
         today_target = now.replace(
-            hour=DAILY_UPDATE_HOUR, minute=DAILY_UPDATE_MINUTE,
+            hour=self._update_hour, minute=self._update_minute,
             second=0, microsecond=0,
         )
         if now >= today_target:
@@ -67,8 +79,8 @@ class HFCRGasCoordinator(DataUpdateCoordinator[dict]):
         unsub = async_track_time_change(
             self.hass,
             self._handle_time_change,
-            hour=DAILY_UPDATE_HOUR,
-            minute=DAILY_UPDATE_MINUTE,
+            hour=self._update_hour,
+            minute=self._update_minute,
             second=0,
         )
         self.config_entry.async_on_unload(unsub)

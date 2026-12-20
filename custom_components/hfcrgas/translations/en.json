@@ -22,6 +22,17 @@
       "already_configured": "This account is already configured"
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "HFCRGas Options",
+        "description": "Choose the daily polling time. Meter data is updated by the gas company early in the morning; set a time at or after the update shown in the official mini program, otherwise the poll may return stale data.",
+        "data": {
+          "update_time": "Daily polling time"
+        }
+      }
+    }
+  },
   "entity": {
     "sensor": {
       "meter_reading": {

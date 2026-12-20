@@ -113,6 +113,13 @@ async def _register_lovelace_resource(hass: HomeAssistant) -> None:
     await _check_and_register()
 
 
+async def _async_options_updated(
+    hass: HomeAssistant, entry: HFCRGasConfigEntry
+) -> None:
+    """选项变更后重载集成，让新的轮询时间生效."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """设置配置条目."""
     api = HFCRGasAPI(
@@ -139,6 +146,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     coordinator = HFCRGasCoordinator(hass, api, entry)
     entry.runtime_data = coordinator
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
