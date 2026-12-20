@@ -6,6 +6,7 @@ import asyncio
 import base64
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -55,6 +56,10 @@ class HFCRGasAPI:
         self.user_name: str | None = None
         self.address: str | None = None
         self.khlx: str = "2"
+
+        # 串行化凭证刷新/重新绑定，避免并发请求重复刷新
+        self._auth_lock = asyncio.Lock()
+        self._last_refresh_ts: float = 0.0
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """获取或创建 HTTP session."""
@@ -280,20 +285,21 @@ class HFCRGasAPI:
         1. 先尝试 getWxDefaultHuhao（如果之前已绑定，直接获取凭证）
         2. 如果失败，执行 bangding 绑定，再获取凭证
         """
-        # 先尝试直接获取凭证（已绑定的情况）
-        if await self._fetch_default_huhao():
-            _LOGGER.info("通过 getWxDefaultHuhao 获取凭证成功")
+        async with self._auth_lock:
+            # 先尝试直接获取凭证（已绑定的情况）
+            if await self._fetch_default_huhao():
+                _LOGGER.info("通过 getWxDefaultHuhao 获取凭证成功")
+                return True
+
+            # 未绑定，需要先绑定
+            _LOGGER.info("未找到绑定信息，尝试绑定")
+            await self._do_bangding()
+
+            # 绑定后再获取凭证
+            if not await self._fetch_default_huhao():
+                raise HFCRGasAuthError("绑定后仍无法获取凭证，请检查户号和手机号")
+
             return True
-
-        # 未绑定，需要先绑定
-        _LOGGER.info("未找到绑定信息，尝试绑定")
-        await self._do_bangding()
-
-        # 绑定后再获取凭证
-        if not await self._fetch_default_huhao():
-            raise HFCRGasAuthError("绑定后仍无法获取凭证，请检查户号和手机号")
-
-        return True
 
     async def _ensure_session_valid(self) -> None:
         """确保 session 有效."""
@@ -301,8 +307,47 @@ class HFCRGasAPI:
             await self.bind()
 
     async def _refresh_credentials(self) -> None:
-        """刷新凭证（不重新绑定，只重新获取 yhh 和 resourceIdentifier）."""
-        await self._fetch_default_huhao()
+        """刷新凭证（不重新绑定，只重新获取 yhh 和 resourceIdentifier）.
+
+        并发请求同时返回 500 时只真正刷新一次，避免重复请求互相覆盖。
+        """
+        async with self._auth_lock:
+            if self._last_refresh_ts and time.monotonic() - self._last_refresh_ts < 15:
+                _LOGGER.debug("凭证刚刚刷新过，跳过重复刷新")
+                return
+            # 先重新访问页面拿新的 JSESSIONID，再获取凭证
+            try:
+                await self._init_session()
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("刷新会话失败，继续尝试刷新凭证")
+            if await self._fetch_default_huhao():
+                self._last_refresh_ts = time.monotonic()
+                _LOGGER.info("凭证刷新成功")
+            else:
+                _LOGGER.warning("凭证刷新失败")
+
+    async def _post_with_retry(
+        self,
+        path: str,
+        data: dict[str, Any] | None = None,
+        attempts: int = 3,
+    ) -> dict[str, Any]:
+        """发送 POST 请求，网络异常/超时时按退避间隔重试."""
+        last_err: HFCRGasAPIError | None = None
+        for attempt in range(attempts):
+            try:
+                return await self._post(path, data)
+            except HFCRGasAPIError as err:
+                last_err = err
+                if attempt < attempts - 1:
+                    delay = 2 * (attempt + 1)
+                    _LOGGER.warning(
+                        "%s 第 %d 次请求失败(%s)，%d 秒后重试",
+                        path, attempt + 1, err, delay,
+                    )
+                    await asyncio.sleep(delay)
+        assert last_err is not None
+        raise last_err
 
     async def _request_with_retry(
         self,
@@ -310,22 +355,37 @@ class HFCRGasAPI:
         data: dict[str, Any],
     ) -> dict[str, Any]:
         """带重试的请求."""
-        result = await self._post(path, data)
+        result = await self._post_with_retry(path, data)
 
         if result.get("status") == 200:
             return result
+
+        # 只有“非法请求”代表会话/凭证失效；其它 5xx 是服务端偶发异常，
+        # 刷新凭证会轮换会话并让并发请求的凭证一起失效，这里只原地退避重试
+        if "非法请求" not in str(result.get("message", "")):
+            for attempt in range(2):
+                delay = 2 * (attempt + 1)
+                _LOGGER.warning("%s 服务端异常(%s)，%d 秒后重试",
+                                path, result.get("message"), delay)
+                await asyncio.sleep(delay)
+                result = await self._post_with_retry(path, data)
+                if result.get("status") == 200:
+                    return result
+            raise HFCRGasAPIError(
+                f"请求 {path} 失败: {result.get('message')}"
+            )
 
         # 可能凭证过期，尝试刷新
         _LOGGER.warning("请求 %s 失败 (status=%s)，尝试刷新凭证",
                         path, result.get("status"))
         try:
             await self._refresh_credentials()
-        except Exception:
-            pass
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("刷新凭证异常", exc_info=True)
 
         # 刷新后重试
         data = self._update_data_with_session(data)
-        result2 = await self._post(path, data)
+        result2 = await self._post_with_retry(path, data)
 
         if result2.get("status") == 200:
             return result2
@@ -334,10 +394,10 @@ class HFCRGasAPI:
         _LOGGER.warning("刷新凭证后仍然失败，尝试重新绑定")
         try:
             await self.bind()
-            data = self._update_data_with_session(data)
-            return await self._post(path, data)
-        except HFCRGasAPIError:
-            raise HFCRGasAPIError(f"请求 {path} 失败")
+        except HFCRGasAPIError as err:
+            raise HFCRGasAPIError(f"请求 {path} 失败") from err
+        data = self._update_data_with_session(data)
+        return await self._post_with_retry(path, data)
 
     def _update_data_with_session(self, data: dict[str, Any]) -> dict[str, Any]:
         """用最新的 session 信息更新请求数据."""
@@ -396,15 +456,14 @@ class HFCRGasAPI:
             "resourceIdentifier": self.resource_identifier,
         }
 
-        try:
-            result = await self._request_with_retry("/query/getQianfei", data)
-            if result.get("status") == 200 and result.get("data"):
-                arrears_data = result["data"]
-                if isinstance(arrears_data, dict):
-                    zong_qianfei = arrears_data.get("zongQianfei", 0)
-                    return float(zong_qianfei)
-        except (HFCRGasAPIError, ValueError, TypeError) as err:
-            _LOGGER.debug("获取欠费金额失败: %s", err)
+        result = await self._request_with_retry("/query/getQianfei", data)
+        if result.get("status") == 200 and result.get("data"):
+            arrears_data = result["data"]
+            if isinstance(arrears_data, dict):
+                try:
+                    return float(arrears_data.get("zongQianfei", 0))
+                except (ValueError, TypeError):
+                    _LOGGER.warning("欠费金额数据异常: %s", arrears_data.get("zongQianfei"))
 
         return 0.0
 
@@ -415,11 +474,11 @@ class HFCRGasAPI:
         auth 从 meiriqiliang 页面获取。
         如果 getBghByYhh 失败，则从 getBillList 的 custNo 字段获取。
         """
-        # 确保会话已初始化（获取 JSESSIONID cookie）
+        # 表信息相关请求依赖有效凭证，先刷新会话和凭证
         try:
-            await self._init_session()
-        except Exception:
-            _LOGGER.debug("初始化会话失败，继续尝试")
+            await self._refresh_credentials()
+        except HFCRGasAPIError as err:
+            _LOGGER.debug("刷新会话凭证失败: %s", err)
 
         # 从 meiriqiliang 页面获取 auth（getBghByYhh 需要）
         page_auth = await self._fetch_page_auth("meiriqiliang")
@@ -433,6 +492,9 @@ class HFCRGasAPI:
         }
         if page_auth:
             data["auth"] = page_auth
+        # 页面 auth 偶发只有 16 字符（无 key 段），此时不做 AES 加密，
+        # 由下方 getBillList 的 custNo 兜底取表号
+        if page_auth and len(page_auth) >= 32:
             # 对 yhh 进行 AES 加密（仅 getBghByYhh 需要）
             aes_key = page_auth[16:]
             aes_iv = page_auth[:16]
@@ -563,30 +625,18 @@ class HFCRGasAPI:
             "resourceIdentifier": self.resource_identifier,
         }
 
-        try:
-            result = await self._request_with_retry("/query/getJtLeiji", data)
-            if result.get("status") == 200 and result.get("data"):
+        result = await self._request_with_retry("/query/getJtLeiji", data)
+        if result.get("status") == 200 and result.get("data"):
+            try:
                 return float(result["data"])
-        except (HFCRGasAPIError, ValueError, TypeError):
-            _LOGGER.debug("获取年度累计用气量失败")
+            except (ValueError, TypeError):
+                _LOGGER.warning("年度累计用气量数据异常: %s", result["data"])
 
         return 0.0
 
-    async def get_tier_info(self) -> dict[str, Any]:
-        """获取阶梯气量详细信息.
-        
-        返回包含：
-        - cumulative_water: 本年度累计用气量
-        - tier1_surplus: 第一阶梯剩余额度
-        - tier2_surplus: 第二阶梯剩余额度
-        - current_tier: 当前所在阶梯
-        - tier_details: 各阶梯详细信息
-        """
-        await self._ensure_session_valid()
-
-        # 获取本年度累计用气量
-        yearly_usage = await self.get_yearly_usage()
-
+    @staticmethod
+    def _calc_tier_info(yearly_usage: float) -> dict[str, Any]:
+        """根据年度累计用气量计算阶梯气量信息."""
         # 合肥燃气阶梯标准（年度）
         TIER1_LIMIT = 360  # 第一阶梯上限
         TIER2_LIMIT = 1680  # 第二阶梯上限
@@ -614,6 +664,20 @@ class HFCRGasAPI:
             "tier2_limit": TIER2_LIMIT,
         }
 
+    async def get_tier_info(self) -> dict[str, Any]:
+        """获取阶梯气量详细信息.
+
+        返回包含：
+        - cumulative_water: 本年度累计用气量
+        - tier1_surplus: 第一阶梯剩余额度
+        - tier2_surplus: 第二阶梯剩余额度
+        - current_tier: 当前所在阶梯
+        - tier_details: 各阶梯详细信息
+        """
+        await self._ensure_session_valid()
+        yearly_usage = await self.get_yearly_usage()
+        return self._calc_tier_info(yearly_usage)
+
     async def _safe_call(self, coro):
         """安全调用协程，捕获异常."""
         try:
@@ -631,18 +695,18 @@ class HFCRGasAPI:
             "resourceIdentifier": self.resource_identifier,
         }
 
-        try:
-            result = await self._request_with_retry("/query/payInfos", data)
-            if result.get("status") == 200 and result.get("data"):
-                pay_infos = result["data"].get("payInfos", [])
-                if pay_infos and isinstance(pay_infos, list):
-                    last = pay_infos[0]
+        result = await self._request_with_retry("/query/payInfos", data)
+        if result.get("status") == 200 and result.get("data"):
+            pay_infos = result["data"].get("payInfos", [])
+            if pay_infos and isinstance(pay_infos, list):
+                last = pay_infos[0]
+                try:
                     return {
                         "amount": float(last.get("rcvAmt", 0)),
                         "date": last.get("payDate"),
                     }
-        except (HFCRGasAPIError, ValueError, TypeError):
-            _LOGGER.debug("获取最近缴费记录失败")
+                except (ValueError, TypeError):
+                    _LOGGER.warning("缴费记录数据异常: %s", last.get("rcvAmt"))
 
         return {"amount": 0.0, "date": None}
 
@@ -653,11 +717,12 @@ class HFCRGasAPI:
         _LOGGER.info("开始获取数据: rqb_gh=%s, rqb_id=%s",
                      self.rqb_gh, self.rqb_id)
 
-        # 初始化会话获取 JSESSIONID Cookie
+        # 凭证与服务端会话绑定：轮询前先重建会话并重新获取凭证，
+        # 否则沿用上次会话的凭证会让整批请求先挂起再返回 500 非法请求
         try:
-            await self._init_session()
-        except Exception:
-            _LOGGER.debug("初始化会话失败，继续尝试获取数据")
+            await self._refresh_credentials()
+        except HFCRGasAPIError as err:
+            _LOGGER.warning("刷新会话凭证失败: %s", err)
 
         # 如果关键参数缺失，初始化表信息
         if not self.rqb_gh or not self.rqb_id:
@@ -666,7 +731,7 @@ class HFCRGasAPI:
             await self._init_meter_info()
 
         # 并行获取所有数据（与 hfgas 参考实现一致）
-        daily_result, bill_result, user_info_result, surplus_result, yearly_result, payment_result, arrears_result, tier_info_result = await asyncio.gather(
+        daily_result, bill_result, user_info_result, surplus_result, yearly_result, payment_result, arrears_result = await asyncio.gather(
             self._safe_call(self.get_daily_usage()),
             self._safe_call(self.get_bill_list()),
             self._safe_call(self.get_user_info()),
@@ -674,9 +739,25 @@ class HFCRGasAPI:
             self._safe_call(self.get_yearly_usage()),
             self._safe_call(self.get_last_payment()),
             self._safe_call(self.get_arrears()),
-            self._safe_call(self.get_tier_info()),
             return_exceptions=True,
         )
+
+        # 核心接口失败时抛出异常，让 coordinator 保留上次数据并重试，避免写入全 0 数据
+        failed = [
+            name
+            for name, value in (
+                ("getWlwDay", daily_result),
+                ("getBillList", bill_result),
+                ("selectUserInfo", user_info_result),
+                ("getSurplus", surplus_result),
+                ("getJtLeiji", yearly_result),
+                ("getQianfei", arrears_result),
+                ("payInfos", payment_result),
+            )
+            if value is None
+        ]
+        if failed:
+            raise HFCRGasAPIError(f"接口请求失败: {', '.join(failed)}")
 
         # 处理用户信息
         user_info = user_info_result if isinstance(user_info_result, dict) else {}
@@ -686,13 +767,9 @@ class HFCRGasAPI:
 
         # 处理日用量数据
         daily_data = daily_result if isinstance(daily_result, dict) else {}
-        if not daily_result:
-            _LOGGER.warning("获取日用量数据失败")
 
         # 处理账单数据
         bill_data = bill_result if isinstance(bill_result, dict) else {}
-        if not bill_result:
-            _LOGGER.warning("获取账单数据失败")
 
         # 处理年度用气量
         yearly_usage = yearly_result if isinstance(yearly_result, (int, float)) else 0.0
@@ -704,14 +781,7 @@ class HFCRGasAPI:
         arrears_amount = arrears_result if isinstance(arrears_result, (int, float)) else 0.0
 
         # 处理阶梯气量信息
-        tier_info = tier_info_result if isinstance(tier_info_result, dict) else {
-            "cumulative_water": yearly_usage,
-            "tier1_surplus": 0,
-            "tier2_surplus": 0,
-            "current_tier": 1,
-            "tier1_limit": 360,
-            "tier2_limit": 1680,
-        }
+        tier_info = self._calc_tier_info(yearly_usage)
 
         # 解析日用量数据（燃气第二天更新前一天数据，所以最新一条就是昨日用气量）
         yesterday_usage = 0.0
